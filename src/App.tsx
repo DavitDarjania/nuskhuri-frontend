@@ -1,500 +1,606 @@
-import { ChangeEvent, CSSProperties, DragEvent, useEffect, useMemo, useRef, useState } from "react";
-import { runOcr } from "./api";
-import type { OcrLine, OcrResponse } from "./types";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  createDocument,
+  deleteAccount,
+  deleteDocument,
+  deletePage,
+  getDocument,
+  getHealth,
+  getMe,
+  getPage,
+  listDocuments,
+  login,
+  register,
+  updateDocument,
+  uploadDocumentPage,
+} from "./lib/api";
+import { clearStoredToken, getStoredToken, setStoredToken } from "./lib/auth";
+import type { DocumentDetail, DocumentSummary, HealthResponse, PageDetail, PageSummary, User } from "./types/api";
+import { AuthForm } from "./components/AuthForm";
+import { ActionDialog, type ActionDialogState } from "./components/ActionDialog";
+import { DocumentSidebar } from "./components/DocumentSidebar";
+import { PageUploader } from "./components/PageUploader";
+import { PageViewer } from "./components/PageViewer";
+import { QuickOcrPanel } from "./components/QuickOcrPanel";
 
-const ACCEPTED_TYPES = ["image/jpeg", "image/png", "image/webp", "image/tiff"];
+type Route =
+  | { name: "login" }
+  | { name: "register" }
+  | { name: "app" }
+  | { name: "document"; documentId: number }
+  | { name: "page"; pageId: number };
 
-type ImageMode = "translated" | "debug" | "page";
-type Status = "idle" | "processing";
-type Language = "ka" | "en";
+type HealthState = {
+  status: "loading" | "ready" | "offline" | "error";
+  data: HealthResponse | null;
+};
 
-const translations = {
-  ka: {
-    brand: "ნუსხური OCR",
-    heroTitle: "ნუსხური ხელნაწერის გაცოცხლება მხედრულ ტექსტად",
-    heroDescription:
-      "ატვირთეთ ძველი გვერდის ფოტო, შეამოწმეთ აღმოჩენილი ხაზები და მიიღეთ მხედრული ტრანსკრიფცია მშვიდ, პერგამენტის მსგავს სამუშაო სივრცეში.",
-    selectManuscript: "ხელნაწერის არჩევა",
-    processingIssue: "დამუშავების პრობლემა",
-    invalidFile: "ატვირთეთ JPEG, PNG, WebP ან TIFF ფორმატის ხელნაწერის სურათი.",
-    tooLargePrefix: "ეს ფაილი არის",
-    tooLargeSuffix: "ატვირთეთ 25 MB-ზე ნაკლები სურათი.",
-    networkError: "ხელნაწერის დამუშავება ახლა ვერ მოხერხდა. სცადეთ ხელახლა ცოტა ხანში.",
-    previewTitle: "ხელნაწერის გადახედვა",
-    chooseImage: "დასაწყებად აირჩიეთ გვერდის სურათი",
-    image: "სურათი",
-    modernText: "მხედრული ტექსტი",
-    original: "ორიგინალი",
-    detection: "ამოცნობა",
-    dropImage: "ჩააგდეთ ხელნაწერის სურათი აქ",
-    formats: "JPEG, PNG, WebP ან TIFF",
-    runningOcr: "მიმდინარეობს ამოცნობა",
-    column: "სვეტი",
-    line: "ხაზი",
-    noMkhedruli: "მხედრული ტექსტი არ არის",
-    noNuskhuri: "ნუსხური ტექსტი არ არის",
-    lineResults: "ხაზების შედეგები",
-    detectedLines: "აღმოჩენილი ხაზი",
-    awaitingUpload: "ველოდებით ატვირთვას",
-    copyText: "ტექსტის კოპირება",
-    copied: "დაკოპირდა",
-    emptyTitle: "ტრანსკრიფცია აქ გამოჩნდება",
-    emptyDescription:
-      "ყოველი აღმოჩენილი ხაზი გამოჩნდება ფრაგმენტით, ორიგინალი ტექსტით, თანამედროვე ქართულით და სანდოობის მაჩვენებლით.",
-    tableLine: "ხაზი",
-    tableCrop: "ფრაგმენტი",
-    tableText: "ტექსტი",
-    tableConfidence: "სანდ.",
-    lines: "ხაზები",
-    none: "არ არის",
-    dimensions: "ზომა",
-    elapsed: "დრო",
-    overlayLabel: "მხედრული ქართული ტექსტის ფენა",
-    viewerLabel: "ხელნაწერის სურათის ნახვა",
-    resultsLabel: "OCR შედეგები",
-    modeLabel: "სურათის რეჟიმი",
-    georgian: "ქართული",
-    english: "English",
-  },
-  en: {
-    brand: "Nuskhuri OCR",
-    heroTitle: "Revive Nuskhuri manuscripts as Mkhedruli text",
-    heroDescription:
-      "Upload an old page image, inspect the detected lines, and receive a Mkhedruli transcription in a calm parchment-like workspace.",
-    selectManuscript: "Select manuscript",
-    processingIssue: "Processing issue",
-    invalidFile: "Upload a JPEG, PNG, WebP, or TIFF manuscript image.",
-    tooLargePrefix: "This file is",
-    tooLargeSuffix: "Upload an image under 25 MB.",
-    networkError: "The manuscript could not be processed right now. Please try again shortly.",
-    previewTitle: "Manuscript preview",
-    chooseImage: "Choose a page image to begin",
-    image: "image",
-    modernText: "Mkhedruli text",
-    original: "Original",
-    detection: "Detection",
-    dropImage: "Drop a manuscript image here",
-    formats: "JPEG, PNG, WebP, or TIFF",
-    runningOcr: "Running OCR",
-    column: "Column",
-    line: "Line",
-    noMkhedruli: "No Mkhedruli text",
-    noNuskhuri: "No Nuskhuri text",
-    lineResults: "Line results",
-    detectedLines: "detected lines",
-    awaitingUpload: "Awaiting upload",
-    copyText: "Copy text",
-    copied: "Copied",
-    emptyTitle: "Your transcription will appear here",
-    emptyDescription:
-      "Each detected line is shown with its crop, original script, converted text, and confidence.",
-    tableLine: "Line",
-    tableCrop: "Crop",
-    tableText: "Text",
-    tableConfidence: "Conf.",
-    lines: "Lines",
-    none: "none",
-    dimensions: "Dimensions",
-    elapsed: "Elapsed",
-    overlayLabel: "Mkhedruli Georgian text overlay",
-    viewerLabel: "Manuscript image viewer",
-    resultsLabel: "OCR results",
-    modeLabel: "Image mode",
-    georgian: "ქართული",
-    english: "English",
-  },
-} satisfies Record<Language, Record<string, string>>;
+function parseRoute(): Route {
+  const path = window.location.pathname;
 
-function formatConfidence(confidence: number): string {
-  return `${Math.round(confidence * 100)}%`;
+  if (path === "/login") return { name: "login" };
+  if (path === "/register") return { name: "register" };
+
+  const documentMatch = path.match(/^\/documents\/(\d+)$/);
+  if (documentMatch) return { name: "document", documentId: Number(documentMatch[1]) };
+
+  const pageMatch = path.match(/^\/pages\/(\d+)$/);
+  if (pageMatch) return { name: "page", pageId: Number(pageMatch[1]) };
+
+  return { name: "app" };
 }
 
-function confidenceTone(confidence: number): "good" | "review" | "low" {
-  if (confidence >= 0.8) return "good";
-  if (confidence >= 0.6) return "review";
-  return "low";
+function formatDate(value: string | null): string {
+  return value ? new Date(value).toLocaleString() : "No date";
 }
 
-function formatBytes(bytes: number): string {
-  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
-  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+function normalizeTitle(title: string): string {
+  return title.trim().toLocaleLowerCase();
 }
 
-function downloadText(filename: string, content: string, type = "text/plain;charset=utf-8") {
-  const blob = new Blob([content], { type });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  link.click();
-  URL.revokeObjectURL(url);
-}
-
-function buildTranscript(lines: OcrLine[], key: "nuskhuri" | "mkhedruli") {
-  return lines.map((line) => line[key]).join("\n");
-}
-
-function buildCsv(lines: OcrLine[]) {
-  const headers = ["id", "column", "line", "confidence", "nuskhuri", "mkhedruli"];
-  const rows = lines.map((line) =>
-    [
-      line.id,
-      line.col,
-      line.line,
-      line.conf.toFixed(3),
-      line.nuskhuri,
-      line.mkhedruli,
-    ]
-      .map((value) => `"${String(value).replaceAll('"', '""')}"`)
-      .join(","),
+function sortPagesByPosition(pages: PageSummary[]): PageSummary[] {
+  return [...pages].sort(
+    (first, second) =>
+      (first.position ?? Number.MAX_SAFE_INTEGER) - (second.position ?? Number.MAX_SAFE_INTEGER) || first.id - second.id,
   );
-
-  return [headers.join(","), ...rows].join("\n");
 }
 
-function getLineBoxStyle(line: OcrLine, result: OcrResponse): CSSProperties {
-  const { width, height } = result.image_dims;
-  const boxHeight = Math.max(line.bbox.bottom - line.bbox.top, 1);
-  const scaledFontSize = Math.max(7, Math.min(18, boxHeight * 0.26));
-
+function normalizeDocument(document: DocumentDetail): DocumentDetail {
   return {
-    left: `${(line.bbox.left / width) * 100}%`,
-    top: `${(line.bbox.top / height) * 100}%`,
-    width: `${((line.bbox.right - line.bbox.left) / width) * 100}%`,
-    height: `${(boxHeight / height) * 100}%`,
-    fontSize: `${scaledFontSize}px`,
+    ...document,
+    pages: sortPagesByPosition(document.pages),
   };
 }
 
+function getDocumentPageNumber(document: DocumentDetail | null, page: PageDetail | null): number | null {
+  if (!document || !page) return null;
+  if (typeof page.position === "number") return page.position;
+  const pageIndex = document.pages.findIndex((item) => item.id === page.id);
+  return pageIndex >= 0 ? pageIndex + 1 : null;
+}
+
+function documentTitleExists(documents: DocumentSummary[], title: string, ignoredDocumentId?: number): boolean {
+  const normalizedTitle = normalizeTitle(title);
+  return documents.some((document) => document.id !== ignoredDocumentId && normalizeTitle(document.title) === normalizedTitle);
+}
+
 function App() {
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const imageStageRef = useRef<HTMLDivElement | null>(null);
-  const [language, setLanguage] = useState<Language>("ka");
-  const [status, setStatus] = useState<Status>("idle");
-  const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<OcrResponse | null>(null);
-  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
-  const [imageMode, setImageMode] = useState<ImageMode>("debug");
-  const [activeLineId, setActiveLineId] = useState<number | null>(null);
-  const [isDragging, setIsDragging] = useState(false);
-  const [copiedLabel, setCopiedLabel] = useState<string | null>(null);
+  const [route, setRoute] = useState<Route>(() => parseRoute());
+  const [token, setToken] = useState<string | null>(() => getStoredToken());
+  const [user, setUser] = useState<User | null>(null);
+  const [authLoading, setAuthLoading] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [booting, setBooting] = useState(true);
+  const [health, setHealth] = useState<HealthState>({ status: "loading", data: null });
+  const [documents, setDocuments] = useState<DocumentSummary[]>([]);
+  const [documentDetail, setDocumentDetail] = useState<DocumentDetail | null>(null);
+  const [pageDetail, setPageDetail] = useState<PageDetail | null>(null);
+  const [libraryLoading, setLibraryLoading] = useState(false);
+  const [documentLoading, setDocumentLoading] = useState(false);
+  const [pageLoading, setPageLoading] = useState(false);
+  const [creatingDocument, setCreatingDocument] = useState(false);
+  const [newDocumentTitle, setNewDocumentTitle] = useState("");
+  const [uploadingPage, setUploadingPage] = useState(false);
+  const [deletingPage, setDeletingPage] = useState(false);
+  const [deletingAccount, setDeletingAccount] = useState(false);
+  const [appError, setAppError] = useState<string | null>(null);
+  const [workspaceMode, setWorkspaceMode] = useState<"library" | "quick">("library");
+  const [actionDialog, setActionDialog] = useState<ActionDialogState | null>(null);
 
-  const activeLine = useMemo(
-    () => result?.lines.find((line) => line.id === activeLineId) || null,
-    [activeLineId, result],
-  );
+  const selectedDocumentId = useMemo(() => {
+    if (route.name === "document") return route.documentId;
+    if (documentDetail) return documentDetail.id;
+    if (pageDetail) return pageDetail.document_id;
+    return null;
+  }, [documentDetail, pageDetail, route]);
 
-  const displayedImage = result
-    ? imageMode === "debug" && result.debug_image_b64
-      ? result.debug_image_b64
-      : result.page_image_b64
-    : previewUrl;
+  const navigate = useCallback((path: string) => {
+    window.history.pushState({}, "", path);
+    setRoute(parseRoute());
+  }, []);
 
-  useEffect(() => {
-    return () => {
-      if (previewUrl) URL.revokeObjectURL(previewUrl);
-    };
-  }, [previewUrl]);
-
-  useEffect(() => {
-    imageStageRef.current?.scrollTo({ top: 0, left: 0 });
-  }, [result, imageMode]);
-
-  async function copy(label: string, value: string) {
-    await navigator.clipboard.writeText(value);
-    setCopiedLabel(label);
-    window.setTimeout(() => setCopiedLabel(null), 1400);
+  function clearWorkspaceState() {
+    setDocuments([]);
+    setDocumentDetail(null);
+    setPageDetail(null);
+    setAppError(null);
+    setNewDocumentTitle("");
+    setWorkspaceMode("library");
   }
 
-  async function handleFile(file: File) {
-    setError(null);
+  const handleUnauthorized = useCallback(() => {
+    clearStoredToken();
+    setToken(null);
+    setUser(null);
+    clearWorkspaceState();
+    navigate("/login");
+  }, [navigate]);
 
-    if (!ACCEPTED_TYPES.includes(file.type)) {
-      setError(t.invalidFile);
-      return;
+  useEffect(() => {
+    function handlePopState() {
+      setRoute(parseRoute());
     }
 
-    if (file.size > 25 * 1024 * 1024) {
-      setError(`${t.tooLargePrefix} ${formatBytes(file.size)}. ${t.tooLargeSuffix}`);
-      return;
+    window.addEventListener("popstate", handlePopState);
+    return () => window.removeEventListener("popstate", handlePopState);
+  }, []);
+
+  useEffect(() => {
+    setHealth({ status: "loading", data: null });
+    getHealth()
+      .then((data) => setHealth({ status: "ready", data }))
+      .catch(() => setHealth({ status: "offline", data: null }));
+  }, []);
+
+  useEffect(() => {
+    async function restoreUser() {
+      if (!token) {
+        setBooting(false);
+        return;
+      }
+
+      try {
+        const response = await getMe(token, handleUnauthorized);
+        setUser(response.user);
+      } catch {
+        handleUnauthorized();
+      } finally {
+        setBooting(false);
+      }
     }
 
-    if (previewUrl) URL.revokeObjectURL(previewUrl);
-    setPreviewUrl(URL.createObjectURL(file));
-    setSelectedFile(file);
-    setResult(null);
-    setActiveLineId(null);
-    setImageMode("translated");
-    setStatus("processing");
+    restoreUser();
+  }, [handleUnauthorized, token]);
 
+  useEffect(() => {
+    if (!token || !user) return;
+
+    setLibraryLoading(true);
+    listDocuments(token, handleUnauthorized)
+      .then((response) => setDocuments(response.documents))
+      .catch((err) => setAppError(err instanceof Error ? err.message : "Could not load documents"))
+      .finally(() => setLibraryLoading(false));
+  }, [handleUnauthorized, token, user]);
+
+  useEffect(() => {
+    if (!token || route.name !== "document") return;
+
+    setWorkspaceMode("library");
+    setDocumentLoading(true);
+    setAppError(null);
+    getDocument(token, route.documentId, handleUnauthorized)
+      .then((response) => {
+        setDocumentDetail(normalizeDocument(response.document));
+        setPageDetail(null);
+      })
+      .catch((err) => setAppError(err instanceof Error ? err.message : "Could not load document"))
+      .finally(() => setDocumentLoading(false));
+  }, [handleUnauthorized, route, token]);
+
+  useEffect(() => {
+    if (!token || route.name !== "page") return;
+
+    setWorkspaceMode("library");
+    setPageLoading(true);
+    setAppError(null);
+    getPage(token, route.pageId, handleUnauthorized)
+      .then((response) => {
+        setPageDetail(response.page);
+        if (!documentDetail || documentDetail.id !== response.page.document_id) {
+          return getDocument(token, response.page.document_id, handleUnauthorized).then((documentResponse) => {
+            setDocumentDetail(normalizeDocument(documentResponse.document));
+          });
+        }
+        return undefined;
+      })
+      .catch((err) => setAppError(err instanceof Error ? err.message : "Could not load page"))
+      .finally(() => setPageLoading(false));
+  }, [documentDetail, handleUnauthorized, route, token]);
+
+  useEffect(() => {
+    if (route.name === "app") {
+      setDocumentDetail(null);
+      setPageDetail(null);
+      setAppError(null);
+    }
+  }, [route.name]);
+
+  useEffect(() => {
+    if (!user && !booting && route.name !== "login" && route.name !== "register") {
+      navigate("/login");
+    }
+  }, [booting, navigate, route.name, user]);
+
+  async function handleAuth(mode: "login" | "register", email: string, password: string) {
+    setAuthLoading(true);
+    setAuthError(null);
     try {
-      const response = await runOcr(file);
-      setResult(response);
-      setActiveLineId(response.lines[0]?.id ?? null);
-      setImageMode("translated");
-      setStatus("idle");
+      const response = mode === "login" ? await login(email, password) : await register(email, password);
+      clearWorkspaceState();
+      setStoredToken(response.access_token);
+      setToken(response.access_token);
+      setUser(response.user);
+      navigate("/app");
     } catch (err) {
-      setStatus("idle");
-      const message = err instanceof Error ? err.message : "OCR failed";
-      setError(
-        message === "Network Error"
-          ? t.networkError
-          : message,
-      );
+      setAuthError(err instanceof Error ? err.message : "Authentication failed");
+    } finally {
+      setAuthLoading(false);
     }
   }
 
-  function handleInputChange(event: ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0];
-    if (file) handleFile(file);
+  function handleLogout() {
+    clearStoredToken();
+    setToken(null);
+    setUser(null);
+    clearWorkspaceState();
+    navigate("/login");
   }
 
-  function handleDrop(event: DragEvent<HTMLLabelElement>) {
-    event.preventDefault();
-    setIsDragging(false);
-
-    const file = event.dataTransfer.files[0];
-    if (file) handleFile(file);
+  async function handleDeleteAccount() {
+    if (!token || !user) return;
+    setActionDialog({
+      kind: "confirm",
+      title: "Delete account",
+      body: `This will permanently delete ${user.email} and all owned documents, pages, line edits, and saved files.`,
+      confirmLabel: "Delete account",
+      variant: "danger",
+      requireText: "DELETE",
+      onConfirm: async () => {
+        setDeletingAccount(true);
+        setAppError(null);
+        try {
+          await deleteAccount(token, handleUnauthorized);
+          clearStoredToken();
+          setToken(null);
+          setUser(null);
+          clearWorkspaceState();
+          navigate("/register");
+        } catch (err) {
+          setAppError(err instanceof Error ? err.message : "Could not delete account");
+        } finally {
+          setDeletingAccount(false);
+        }
+      },
+    });
   }
 
-  const isUploadDisabled = status === "processing";
-  const totalText = result ? buildTranscript(result.lines, "mkhedruli") : "";
-  const t = translations[language];
+  async function handleCreateDocument() {
+    if (!token || !newDocumentTitle.trim()) return;
+
+    if (documentTitleExists(documents, newDocumentTitle)) {
+      setAppError("Document title already exists");
+      return;
+    }
+
+    setCreatingDocument(true);
+    setAppError(null);
+    try {
+      const response = await createDocument(token, newDocumentTitle.trim(), handleUnauthorized);
+      const document = normalizeDocument(response.document);
+      setDocuments((items) => [document, ...items]);
+      setDocumentDetail(document);
+      setNewDocumentTitle("");
+      navigate(`/documents/${response.document.id}`);
+    } catch (err) {
+      setAppError(err instanceof Error ? err.message : "Could not create document");
+    } finally {
+      setCreatingDocument(false);
+    }
+  }
+
+  async function handleRenameDocument(document: DocumentSummary) {
+    if (!token) return;
+
+    setActionDialog({
+      kind: "input",
+      title: "Rename document",
+      label: "Document title",
+      initialValue: document.title,
+      confirmLabel: "Save title",
+      validate: (value) => {
+        if (!value.trim()) return "Document title is required";
+        if (documentTitleExists(documents, value, document.id)) return "Document title already exists";
+        return null;
+      },
+      onConfirm: async (nextTitle) => {
+        setAppError(null);
+        try {
+          const response = await updateDocument(token, document.id, nextTitle, handleUnauthorized);
+          const updatedDocument = normalizeDocument(response.document);
+          setDocuments((items) => items.map((item) => (item.id === document.id ? updatedDocument : item)));
+          if (documentDetail?.id === document.id) {
+            setDocumentDetail(updatedDocument);
+          }
+        } catch (err) {
+          setAppError(err instanceof Error ? err.message : "Could not rename document");
+        }
+      },
+    });
+  }
+
+  async function handleDeleteDocument(document: DocumentSummary) {
+    if (!token) return;
+    setActionDialog({
+      kind: "confirm",
+      title: "Delete document",
+      body: `Delete "${document.title}" and all saved OCR pages inside it?`,
+      confirmLabel: "Delete document",
+      variant: "danger",
+      onConfirm: async () => {
+        setAppError(null);
+        try {
+          await deleteDocument(token, document.id, handleUnauthorized);
+          setDocuments((items) => items.filter((item) => item.id !== document.id));
+          if (selectedDocumentId === document.id) {
+            setDocumentDetail(null);
+            setPageDetail(null);
+            navigate("/app");
+          }
+        } catch (err) {
+          setAppError(err instanceof Error ? err.message : "Could not delete document");
+        }
+      },
+    });
+  }
+
+  async function handleUploadPage(file: File) {
+    if (!token || !documentDetail) return;
+
+    setUploadingPage(true);
+    setAppError(null);
+    try {
+      const response = await uploadDocumentPage(token, documentDetail.id, file, handleUnauthorized);
+      setPageDetail(response.page);
+      setDocumentDetail({
+        ...documentDetail,
+        page_count: documentDetail.page_count + 1,
+        pages: sortPagesByPosition([
+          {
+            id: response.page.id,
+            document_id: response.page.document_id,
+            position: response.page.position,
+            width: response.page.width,
+            height: response.page.height,
+            elapsed_ms: response.page.elapsed_ms,
+            line_count: response.page.line_count,
+            created_at: response.page.created_at,
+          },
+          ...documentDetail.pages,
+        ]),
+      });
+      setDocuments((items) =>
+        items.map((item) =>
+          item.id === documentDetail.id ? { ...item, page_count: item.page_count + 1, updated_at: new Date().toISOString() } : item,
+        ),
+      );
+      navigate(`/pages/${response.page.id}`);
+    } catch (err) {
+      setAppError(err instanceof Error ? err.message : "Could not upload page");
+    } finally {
+      setUploadingPage(false);
+    }
+  }
+
+  async function handleDeletePage(page: Pick<PageDetail, "id" | "document_id"> & Partial<Pick<PageDetail, "position">>) {
+    if (!token) return;
+    setActionDialog({
+      kind: "confirm",
+      title: "Delete page",
+      body: `Delete page ${page.position ?? page.id} and its saved OCR lines?`,
+      confirmLabel: "Delete page",
+      variant: "danger",
+      onConfirm: async () => {
+        setDeletingPage(true);
+        setAppError(null);
+        try {
+          await deletePage(token, page.id, handleUnauthorized);
+
+          const nextPages = documentDetail?.pages.filter((item) => item.id !== page.id) ?? [];
+          if (documentDetail?.id === page.document_id) {
+            setDocumentDetail({
+              ...documentDetail,
+              page_count: Math.max(documentDetail.page_count - 1, 0),
+              pages: sortPagesByPosition(nextPages),
+              updated_at: new Date().toISOString(),
+            });
+          }
+
+          setDocuments((items) =>
+            items.map((item) =>
+              item.id === page.document_id
+                ? { ...item, page_count: Math.max(item.page_count - 1, 0), updated_at: new Date().toISOString() }
+                : item,
+            ),
+          );
+          setPageDetail(null);
+          navigate(`/documents/${page.document_id}`);
+        } catch (err) {
+          setAppError(err instanceof Error ? err.message : "Could not delete page");
+        } finally {
+          setDeletingPage(false);
+        }
+      },
+    });
+  }
+
+  if (booting) {
+    return (
+      <main className="loading-screen">
+        <strong>Nuskhuri OCR</strong>
+        <span>Restoring session...</span>
+      </main>
+    );
+  }
+
+  if (!user || route.name === "login" || route.name === "register") {
+    const mode = route.name === "register" ? "register" : "login";
+    return (
+      <AuthForm
+        mode={mode}
+        error={authError}
+        loading={authLoading}
+        onSubmit={(email, password) => handleAuth(mode, email, password)}
+        onSwitch={() => navigate(mode === "login" ? "/register" : "/login")}
+      />
+    );
+  }
 
   return (
-    <main className="shell" lang={language}>
-      <section className="hero">
-        <div className="language-switcher" aria-label="Language">
-          <button
-            type="button"
-            className={language === "ka" ? "active" : ""}
-            onClick={() => setLanguage("ka")}
-          >
-            {t.georgian}
+    <main className="app-shell">
+      <header className="topbar">
+        <div>
+          <p className="eyebrow">Nuskhuri OCR</p>
+          <h1>Manuscript workspace</h1>
+        </div>
+        <div className="topbar-meta">
+          <span className={`status-pill status-${health.status}`}>
+            {health.status === "loading" && "Backend loading"}
+            {health.status === "ready" && "Backend ready"}
+            {health.status === "offline" && "Backend offline"}
+            {health.status === "error" && "Backend error"}
+          </span>
+          {health.data && <span>{health.data.max_upload_mb} MB max upload</span>}
+          <span>{user.email}</span>
+          <button className="account-delete-action" type="button" disabled={deletingAccount} onClick={handleDeleteAccount}>
+            {deletingAccount ? "Deleting..." : "Delete account"}
           </button>
-          <button
-            type="button"
-            className={language === "en" ? "active" : ""}
-            onClick={() => setLanguage("en")}
-          >
-            {t.english}
+          <button type="button" onClick={handleLogout}>
+            Logout
           </button>
         </div>
+      </header>
 
-        <div className="hero-copy">
-          <p className="eyebrow">{t.brand}</p>
-          <h1>{t.heroTitle}</h1>
-          <p>{t.heroDescription}</p>
-          <div className="hero-actions">
+      <div className="app-body">
+        <DocumentSidebar
+          documents={documents}
+          selectedDocumentId={selectedDocumentId}
+          loading={libraryLoading}
+          creating={creatingDocument}
+          newTitle={newDocumentTitle}
+          onNewTitleChange={setNewDocumentTitle}
+          onCreate={handleCreateDocument}
+          onSelect={(documentId) => navigate(`/documents/${documentId}`)}
+          onRename={handleRenameDocument}
+          onDelete={handleDeleteDocument}
+        />
+
+        <section className="workspace">
+          <div className="workspace-tabs">
             <button
-              className="button primary"
               type="button"
-              disabled={isUploadDisabled}
-              onClick={() => fileInputRef.current?.click()}
+              className={workspaceMode === "library" ? "active" : ""}
+              onClick={() => setWorkspaceMode("library")}
             >
-              {t.selectManuscript}
+              Saved library
             </button>
-            {selectedFile && <span>{selectedFile.name}</span>}
-          </div>
-        </div>
-
-      </section>
-
-      {error && (
-        <section className="alert" role="alert">
-          <strong>{t.processingIssue}</strong>
-          <span>{error}</span>
-        </section>
-      )}
-
-      <section className="workspace">
-        <section className="viewer-panel" aria-label={t.viewerLabel}>
-          <div className="viewer-toolbar">
-            <div>
-              <strong>{selectedFile?.name || t.previewTitle}</strong>
-              <span>{selectedFile ? `${formatBytes(selectedFile.size)} ${t.image}` : t.chooseImage}</span>
-            </div>
-
-            {result && (
-              <div className="segmented" aria-label={t.modeLabel}>
-                <button
-                  type="button"
-                  className={imageMode === "translated" ? "active" : ""}
-                  onClick={() => setImageMode("translated")}
-                >
-                  {t.modernText}
-                </button>
-                <button
-                  type="button"
-                  className={imageMode === "page" ? "active" : ""}
-                  onClick={() => setImageMode("page")}
-                >
-                  {t.original}
-                </button>
-                <button
-                  type="button"
-                  className={imageMode === "debug" ? "active" : ""}
-                  disabled={!result.debug_image_b64}
-                  onClick={() => setImageMode("debug")}
-                >
-                  {t.detection}
-                </button>
-              </div>
-            )}
+            <button type="button" className={workspaceMode === "quick" ? "active" : ""} onClick={() => setWorkspaceMode("quick")}>
+              Quick OCR
+            </button>
           </div>
 
-          <div ref={imageStageRef} className="image-stage">
-            {displayedImage ? (
-              <div className="image-canvas">
-                <img src={displayedImage} alt="Manuscript preview" />
-                {result && imageMode === "translated" && (
-                  <div className="translation-layer" aria-label={t.overlayLabel}>
-                    {result.lines.map((line) => (
-                      <button
-                        key={line.id}
-                        type="button"
-                        className={`translation-box ${activeLineId === line.id ? "active" : ""}`}
-                        style={getLineBoxStyle(line, result)}
-                        onClick={() => setActiveLineId(line.id)}
-                        title={line.mkhedruli}
-                      >
-                        {line.mkhedruli || "—"}
-                      </button>
+          {appError && <p className="form-error">{appError}</p>}
+
+          {workspaceMode === "quick" && <QuickOcrPanel maxUploadMb={health.data?.max_upload_mb} />}
+
+          {workspaceMode === "library" && (
+            <>
+              {!documentDetail && !pageDetail && (
+                <div className="empty-state">
+                  <strong>Select or create a document</strong>
+                  <span>Saved OCR pages are organized by document in the left sidebar.</span>
+                </div>
+              )}
+
+              {documentLoading && <p className="muted">Loading document...</p>}
+              {pageLoading && <p className="muted">Loading page...</p>}
+
+              {documentDetail && !pageDetail && (
+                <section className="document-detail">
+                  <div className="section-head">
+                    <div>
+                      <p className="eyebrow">Document</p>
+                      <h2>{documentDetail.title}</h2>
+                      <span className="muted">
+                        {documentDetail.page_count} pages · Updated {formatDate(documentDetail.updated_at)}
+                      </span>
+                    </div>
+                  </div>
+
+                  <PageUploader
+                    disabled={uploadingPage}
+                    processing={uploadingPage}
+                    maxUploadMb={health.data?.max_upload_mb}
+                    onUpload={handleUploadPage}
+                  />
+
+                  <div className="page-list">
+                    {documentDetail.pages.length === 0 && (
+                      <div className="empty-state compact">
+                        <strong>No pages saved</strong>
+                        <span>Upload a manuscript page to run OCR and save results.</span>
+                      </div>
+                    )}
+                    {documentDetail.pages.map((page, index) => (
+                      <div key={page.id} className="page-item">
+                        <button className="page-open" type="button" onClick={() => navigate(`/pages/${page.id}`)}>
+                          <strong>Page {page.position ?? index + 1}</strong>
+                          <span>{page.line_count} lines</span>
+                          <span>
+                            {page.width} x {page.height}
+                          </span>
+                          <span>{page.elapsed_ms} ms</span>
+                          <span>{formatDate(page.created_at)}</span>
+                        </button>
+                        <button
+                          className="page-delete"
+                          type="button"
+                          disabled={deletingPage}
+                          onClick={() => handleDeletePage(page)}
+                        >
+                          Delete
+                        </button>
+                      </div>
                     ))}
                   </div>
-                )}
-              </div>
-            ) : (
-              <label
-                className={`drop-zone ${isDragging ? "dragging" : ""}`}
-                onDragEnter={() => setIsDragging(true)}
-                onDragOver={(event) => event.preventDefault()}
-                onDragLeave={() => setIsDragging(false)}
-                onDrop={handleDrop}
-              >
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept={ACCEPTED_TYPES.join(",")}
-                  disabled={isUploadDisabled}
-                  onChange={handleInputChange}
+                </section>
+              )}
+
+              {pageDetail && token && (
+                <PageViewer
+                  token={token}
+                  page={pageDetail}
+                  pageNumber={getDocumentPageNumber(documentDetail, pageDetail)}
+                  onPageChange={setPageDetail}
+                  onDeletePage={handleDeletePage}
+                  deletingPage={deletingPage}
+                  onUnauthorized={handleUnauthorized}
                 />
-                <span className="upload-mark" aria-hidden="true">
-                  +
-                </span>
-                <strong>{t.dropImage}</strong>
-                <small>{t.formats}</small>
-              </label>
-            )}
-
-            {displayedImage && (
-              <input
-                ref={fileInputRef}
-                className="hidden-input"
-                type="file"
-                accept={ACCEPTED_TYPES.join(",")}
-                disabled={isUploadDisabled}
-                onChange={handleInputChange}
-              />
-            )}
-
-            {status === "processing" && (
-              <div className="processing-overlay">
-                <span className="spinner" aria-hidden="true" />
-                <strong>{t.runningOcr}</strong>
-              </div>
-            )}
-          </div>
-
-          {activeLine && (
-            <div className="line-detail">
-              <img src={activeLine.image_b64} alt={`Line crop ${activeLine.id}`} />
-              <div>
-                <span>{t.column} {activeLine.col} · {t.line} {activeLine.line}</span>
-                <strong className="mkhedruli-text">{activeLine.mkhedruli || t.noMkhedruli}</strong>
-                <small className="nuskhuri-text">{activeLine.nuskhuri || t.noNuskhuri}</small>
-              </div>
-            </div>
+              )}
+            </>
           )}
         </section>
-
-        <aside className="results-panel" aria-label={t.resultsLabel}>
-          <div className="results-head">
-            <div>
-              <p className="eyebrow">{t.lineResults}</p>
-              <h2>{result ? `${result.lines.length} ${t.detectedLines}` : t.awaitingUpload}</h2>
-            </div>
-
-            {result && (
-              <div className="copy-actions">
-                <button type="button" onClick={() => copy("Mkhedruli", totalText)}>
-                  {copiedLabel === "Mkhedruli" ? t.copied : t.copyText}
-                </button>
-                <button type="button" onClick={() => downloadText("nuskhuri-ocr.csv", buildCsv(result.lines), "text/csv;charset=utf-8")}>
-                  CSV
-                </button>
-              </div>
-            )}
-          </div>
-
-          {!result && (
-            <div className="empty-state">
-              <strong>{t.emptyTitle}</strong>
-              <span>{t.emptyDescription}</span>
-            </div>
-          )}
-
-          {result && (
-            <div className="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>{t.tableLine}</th>
-                    <th>{t.tableCrop}</th>
-                    <th>{t.tableText}</th>
-                    <th>{t.tableConfidence}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {result.lines.map((line) => (
-                    <tr
-                      key={line.id}
-                      className={activeLineId === line.id ? "selected-row" : ""}
-                      onClick={() => setActiveLineId(line.id)}
-                    >
-                      <td>
-                        <strong>C{line.col}</strong>
-                        <span>L{line.line}</span>
-                      </td>
-                      <td>
-                        <img className="line-crop" src={line.image_b64} alt={`Column ${line.col}, line ${line.line}`} />
-                      </td>
-                      <td>
-                        <p className="nuskhuri-text">{line.nuskhuri || "—"}</p>
-                        <p className="mkhedruli-text">{line.mkhedruli || "—"}</p>
-                      </td>
-                      <td>
-                        <span className={`confidence ${confidenceTone(line.conf)}`}>
-                          {formatConfidence(line.conf)}
-                        </span>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </aside>
-      </section>
-
-      <footer className="status-strip">
-        <span>{t.lines}: {result ? result.lines.length : t.none}</span>
-        <span>
-          {t.dimensions}: {result ? `${result.image_dims.width} x ${result.image_dims.height}` : t.none}
-        </span>
-        <span>{t.elapsed}: {result ? `${result.elapsed_ms} ms` : t.none}</span>
-      </footer>
+      </div>
+      <ActionDialog dialog={actionDialog} onClose={() => setActionDialog(null)} />
     </main>
   );
 }

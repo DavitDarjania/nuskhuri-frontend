@@ -4,7 +4,7 @@ This document is for building a separate frontend app that talks to the Nuskhuri
 
 ## Backend Summary
 
-The backend is an API-only Flask service. It accepts a manuscript image, extracts text-line crops, runs OCR on each line, converts Nuskhuri text to Mkhedruli, and returns a structured JSON response.
+The backend is an API-only Flask service. It accepts manuscript images, extracts text-line crops, runs OCR on each line, converts Nuskhuri text to Mkhedruli, and can save OCR results into an authenticated user library.
 
 Default local backend URL:
 
@@ -18,7 +18,10 @@ Main endpoints:
 |--------|------|---------|
 | `GET` | `/` | Small service info response |
 | `GET` | `/api/health` | Check backend/model status |
-| `POST` | `/api/ocr` | Upload image and run OCR |
+| `POST` | `/api/ocr` | Temporary upload image and run OCR without saving |
+| `POST` | `/api/auth/register` | Register user |
+| `POST` | `/api/auth/login` | Login user |
+| `GET` | `/api/documents` | List saved library documents |
 
 ## Running The Backend
 
@@ -51,6 +54,9 @@ The frontend usually only cares about `PORT` and `CORS_ORIGINS`.
 | `OCR_BATCH_SIZE` | `16` | Backend OCR line batch size |
 | `MODEL_PATH` | bundled `.keras` file | Usually do not change |
 | `VOCAB_PATH` | bundled `.json` file | Usually do not change |
+| `DATABASE_URL` | `sqlite:///storage/nuskhuri.db` | Local/prod database |
+| `JWT_SECRET_KEY` | placeholder | Must be strong in production |
+| `STORAGE_DIR` | `storage` | Saved image/file root |
 
 For a local frontend on `http://localhost:3000`, you can run:
 
@@ -90,6 +96,46 @@ export const OCR_API_URL =
 ```
 
 If you use Next.js, do not include the `import.meta.env` line unless your build setup supports it. Use the version that matches your framework.
+
+## Authentication
+
+Register:
+
+```ts
+const response = await fetch(`${OCR_API_URL}/api/auth/register`, {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ email, password }),
+});
+const payload = await response.json();
+localStorage.setItem("access_token", payload.access_token);
+```
+
+Login uses the same body at `/api/auth/login`.
+
+Authenticated library requests must include:
+
+```ts
+headers: {
+  Authorization: `Bearer ${accessToken}`,
+}
+```
+
+Current user:
+
+```http
+GET /api/auth/me
+Authorization: Bearer <token>
+```
+
+Delete current account:
+
+```http
+DELETE /api/auth/me
+Authorization: Bearer <token>
+```
+
+This deletes the user, all owned documents/pages/lines, and stored OCR image files. On success, clear the local access token and redirect to register/login.
 
 ## Health Check
 
@@ -216,9 +262,17 @@ Example:
       "line": 1,
       "image_b64": "data:image/png;base64,...",
       "nuskhuri": "ⴋⴀⴐⴍⴀⴋⴑ",
+      "raw_nuskhuri": "ⴋⴀⴐⴍⴀⴋⴑ",
       "mkhedruli": "მაროამს",
       "conf": 0.823,
       "origH": 52,
+      "tokens": [
+        {
+          "text": "ⴋⴀⴐⴍⴀⴋⴑ",
+          "mkhedruli": "მაროამს",
+          "in_lexicon": false
+        }
+      ],
       "bbox": {
         "top": 120,
         "bottom": 174,
@@ -239,6 +293,12 @@ Example:
     { "left": 48, "right": 1020 },
     { "left": 1100, "right": 2098 }
   ],
+  "postprocess": {
+    "enabled": true,
+    "nuskhuri": "ⴋⴀⴐⴍⴀⴋⴑ",
+    "mkhedruli": "მაროამს",
+    "report": []
+  },
   "image_dims": {
     "width": 2160,
     "height": 3000
@@ -263,10 +323,34 @@ export type OcrLine = {
   line: number;
   image_b64: string;
   nuskhuri: string;
+  raw_nuskhuri: string;
   mkhedruli: string;
   conf: number;
   origH: number;
+  tokens: Array<{
+    text: string;
+    mkhedruli?: string;
+    in_lexicon?: boolean;
+    abbreviation?: boolean;
+  }>;
   bbox: BoundingBox;
+};
+
+export type PostprocessReportEntry = {
+  token: string;
+  token_mkhedruli: string;
+  line_number: number;
+  position: number;
+  in_lexicon: false;
+  suggestions: Array<{
+    match: string;
+    mkhedruli: string;
+    distance: number;
+    frequency: number;
+  }>;
+  auto_corrected: boolean;
+  corrected_to: string | null;
+  corrected_to_mkhedruli: string | null;
 };
 
 export type OcrResponse = {
@@ -279,6 +363,12 @@ export type OcrResponse = {
     left: number;
     right: number;
   }>;
+  postprocess: {
+    enabled: boolean;
+    nuskhuri: string;
+    mkhedruli: string;
+    report: PostprocessReportEntry[];
+  };
   image_dims: {
     width: number;
     height: number;
@@ -557,6 +647,83 @@ export default function OcrApp() {
 }
 ```
 
+## Saved Library API
+
+Create a document:
+
+```ts
+await fetch(`${OCR_API_URL}/api/documents`, {
+  method: "POST",
+  headers: {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${accessToken}`,
+  },
+  body: JSON.stringify({ title: "My Manuscript" }),
+});
+```
+
+For one user, document titles are unique after trimming whitespace and ignoring case. Creating or renaming to a duplicate title returns `409` with `document title already exists`.
+
+Run OCR and save it to a document:
+
+```ts
+const formData = new FormData();
+formData.append("image", file);
+
+await fetch(`${OCR_API_URL}/api/documents/${documentId}/pages/ocr`, {
+  method: "POST",
+  headers: {
+    Authorization: `Bearer ${accessToken}`,
+  },
+  body: formData,
+});
+```
+
+Edit a saved OCR line:
+
+```ts
+await fetch(`${OCR_API_URL}/api/lines/${lineId}`, {
+  method: "PATCH",
+  headers: {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${accessToken}`,
+  },
+  body: JSON.stringify({
+    edited_nuskhuri: "ⴋⴀⴑ",
+  }),
+});
+```
+
+Useful saved-library endpoints:
+
+| Method | Path |
+|--------|------|
+| `GET` | `/api/documents` |
+| `POST` | `/api/documents` |
+| `GET` | `/api/documents/:id` |
+| `PATCH` | `/api/documents/:id` |
+| `DELETE` | `/api/documents/:id` |
+| `POST` | `/api/documents/:id/pages/ocr` |
+| `GET` | `/api/pages/:id` |
+| `DELETE` | `/api/pages/:id` |
+| `PATCH` | `/api/lines/:id` |
+| `GET` | `/api/pages/:id/export.txt` |
+| `GET` | `/api/pages/:id/export.json` |
+| `GET` | `/api/files/:storagePath` |
+
+Saved page and line objects return relative storage paths. Fetch those images with an authenticated request to `/api/files/<path>`.
+
+Saved page objects include the same post-processing shape used by temporary OCR:
+
+```ts
+postprocess: {
+  enabled: boolean;
+  nuskhuri: string;
+  mkhedruli: string;
+  report: PostprocessReportEntry[];
+}
+```
+
 ## Recommended Frontend Features
 
 Start with these:
@@ -588,4 +755,3 @@ Nice later upgrades:
 - Use `MAX_UPLOAD_MB` from `/api/health` to validate file size before upload.
 - If frontend and backend are on different origins, set `CORS_ORIGINS`.
 - Use the `debug_image_b64` result to help users trust line detection.
-
